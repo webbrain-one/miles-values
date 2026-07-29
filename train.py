@@ -67,6 +67,10 @@ async def train(args):
         await rollout_manager.eval.remote(rollout_id=0)
 
     async def offload_train():
+        if getattr(args, "colocate_critic", False):
+            # Colocate-critic: each model auto-sleeps inside train(), so there is
+            # no explicit offload to do here.
+            return
         if args.offload_train:
             if args.use_critic:
                 await critic_model.offload()
@@ -102,10 +106,25 @@ async def train(args):
             await rollout_manager.offload.remote(tags=offload_tags)
 
         if args.use_critic:
-            critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_ref))
-            if rollout_id >= args.num_critic_only_steps:
-                await actor_model.train(rollout_id, rollout_data_ref)
-            await critic_task
+            if getattr(args, "colocate_critic", False):
+                # Colocate-critic: submit the critic first (returns Ray ObjectRefs),
+                # then submit the actor with those refs as external_data. Ray
+                # auto-resolves the dependency: the actor won't wake_up until the
+                # critic has finished and slept, preventing both models from being
+                # resident on the shared GPUs at once (which would OOM).
+                value_refs = critic_model.submit_train(rollout_id, rollout_data_ref)
+                if rollout_id >= args.num_critic_only_steps:
+                    actor_refs = actor_model.submit_train(
+                        rollout_id, rollout_data_ref, external_data=value_refs
+                    )
+                    await asyncio.gather(*actor_refs)
+                else:
+                    await asyncio.gather(*value_refs)
+            else:
+                critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_ref))
+                if rollout_id >= args.num_critic_only_steps:
+                    await actor_model.train(rollout_id, rollout_data_ref)
+                await critic_task
         else:
             await actor_model.train(rollout_id, rollout_data_ref)
         remove_rollout_data_refs(args, rollout_data_ref)
@@ -119,14 +138,30 @@ async def train(args):
                 os.remove(args.save_trigger_sentinel)
 
         await offload_train()
-        if args.offload_rollout:
+
+        # Colocate-critic critic-only warmup: the actor is not trained, so its
+        # weights (and thus the rollout-engine weights) are unchanged — skip the
+        # expensive weight sync and eval. This gate is scoped to colocate_critic
+        # so the separated-critic path keeps its original behavior exactly.
+        colocate_critic_only = getattr(args, "colocate_critic", False) and rollout_id < args.num_critic_only_steps
+
+        if not colocate_critic_only:
+            if args.offload_rollout:
+                await rollout_manager.onload_weights.remote()
+            await actor_model.update_weights(rollout_id=rollout_id)
+            if args.offload_rollout:
+                await rollout_manager.onload_kv.remote()
+        elif args.offload_rollout and args.colocate:
+            # Sync-colocate critic-only: engines were offloaded for critic training,
+            # so they must be onloaded with a proper weight sync before the next
+            # generate() — a bare onload without update_weights corrupts CUDA graphs.
             await rollout_manager.onload_weights.remote()
-        await actor_model.update_weights(rollout_id=rollout_id)
-        if args.offload_rollout:
+            await actor_model.update_weights(rollout_id=rollout_id)
             await rollout_manager.onload_kv.remote()
 
-        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
-            await rollout_manager.eval.remote(rollout_id)
+        if not colocate_critic_only:
+            if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
+                await rollout_manager.eval.remote(rollout_id)
 
         if (
             args.debug_exit_after_rollout is not None

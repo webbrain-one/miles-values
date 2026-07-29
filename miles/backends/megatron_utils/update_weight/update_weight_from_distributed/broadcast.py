@@ -90,6 +90,23 @@ class UpdateWeightFromDistributed(DistBucketedWeightUpdateMixin):
                 self.args, self._group_name, rollout_engines
             )
 
+    def disconnect_rollout_engines(self) -> None:
+        """Tear down NCCL groups to rollout engines before sleep.
+
+        After ``tms.pause()`` the NCCL communicator's GPU-side buffers become
+        invalid, so we must cleanly destroy the group on both training and
+        engine sides *before* pausing.  A fresh group is created by the next
+        ``connect_rollout_engines()`` call after wake-up.
+        """
+        if self._is_source and self._model_update_groups is not None:
+            disconnect_rollout_engines_from_distributed(
+                self.args,
+                self._group_name,
+                self._model_update_groups,
+                self.rollout_engines,
+            )
+        self._model_update_groups = None
+
     @property
     def _is_source(self):
         """If it's the source gpu that broadcasting weights to rollout side"""

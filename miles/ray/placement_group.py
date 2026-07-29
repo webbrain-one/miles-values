@@ -90,11 +90,14 @@ def _create_placement_group(num_gpus):
 def create_placement_groups(args):
     """Create placement groups for actor and rollout engines."""
 
+    # colocate-critic: critic reuses actor GPUs, so it never adds to num_gpus.
+    colocate_critic = getattr(args, "colocate_critic", False)
+
     num_gpus = 0
     if args.debug_train_only:
         num_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
         rollout_offset = 0
-        if args.use_critic:
+        if args.use_critic and not colocate_critic:
             num_gpus += args.critic_num_nodes * args.critic_num_gpus_per_node
             critic_offset = args.actor_num_nodes * args.actor_num_gpus_per_node
     elif args.debug_rollout_only:
@@ -103,13 +106,13 @@ def create_placement_groups(args):
     elif args.colocate:
         num_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node
         rollout_offset = 0
-        if args.use_critic:
+        if args.use_critic and not colocate_critic:
             num_gpus += args.critic_num_nodes * args.critic_num_gpus_per_node
             critic_offset = args.actor_num_nodes * args.actor_num_gpus_per_node
     else:
         num_gpus = args.actor_num_nodes * args.actor_num_gpus_per_node + args.rollout_num_gpus
         rollout_offset = args.actor_num_nodes * args.actor_num_gpus_per_node
-        if args.use_critic:
+        if args.use_critic and not colocate_critic:
             num_gpus += args.critic_num_nodes * args.critic_num_gpus_per_node
             critic_offset = args.actor_num_nodes * args.actor_num_gpus_per_node
             rollout_offset += args.critic_num_nodes * args.critic_num_gpus_per_node
@@ -120,12 +123,21 @@ def create_placement_groups(args):
     rollout_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[rollout_offset:]
     rollout_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[rollout_offset:]
     if args.use_critic:
-        critic_pg_reordered_bundle_indices = actor_pg_reordered_bundle_indices[critic_offset:]
-        critic_pg_reordered_gpu_ids = actor_pg_reordered_gpu_ids[critic_offset:]
+        if colocate_critic:
+            # Critic reuses actor's PG — same GPUs, time-shared via offload/wake_up.
+            critic_pg = (pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids)
+        else:
+            critic_pg = (
+                pg,
+                actor_pg_reordered_bundle_indices[critic_offset:],
+                actor_pg_reordered_gpu_ids[critic_offset:],
+            )
+    else:
+        critic_pg = None
 
     return {
         "actor": (pg, actor_pg_reordered_bundle_indices, actor_pg_reordered_gpu_ids),
-        "critic": (pg, critic_pg_reordered_bundle_indices, critic_pg_reordered_gpu_ids) if args.use_critic else None,
+        "critic": critic_pg,
         "rollout": (pg, rollout_pg_reordered_bundle_indices, rollout_pg_reordered_gpu_ids),
     }
 
@@ -180,7 +192,10 @@ async def create_training_models(args, pgs, rollout_manager):
 
     if args.use_critic:
         await critic_init_task
-        await actor_model.connect(critic_model)
+        if not getattr(args, "colocate_critic", False):
+            # Separated-critic: create NCCL groups for actor↔critic value sync.
+            # Colocate-critic exchanges values via Ray object store instead.
+            await actor_model.connect(critic_model)
 
     await actor_model.set_rollout_manager()
     if args.rollout_global_dataset:

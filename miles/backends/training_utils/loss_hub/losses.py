@@ -10,7 +10,12 @@ from miles.backends.training_utils.cp_utils import (
     get_sum_of_sample_mean,
 )
 from miles.backends.training_utils.loss_hub.corrections import vanilla_tis_function
-from miles.backends.training_utils.loss_hub.logit_processors import get_log_probs_and_entropy, get_values
+from miles.backends.training_utils.loss_hub.logit_processors import (
+    _value_support,
+    get_log_probs_and_entropy,
+    get_responses,
+    get_values,
+)
 from miles.backends.training_utils.loss_hub.math_utils import (
     compute_approx_kl,
     compute_ess_ratio_contribution,
@@ -367,60 +372,211 @@ def policy_loss_function(
     return loss, reported_loss
 
 
-def value_loss_function(
-    args: Namespace,
-    batch: RolloutBatch,
-    logits: torch.Tensor,
-    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
-) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-    """Compute clipped value loss and metrics.
+def _two_hot_target_distribution(targets: torch.Tensor, support: torch.Tensor) -> torch.Tensor:
+    """Project scalar targets onto two adjacent support bins via linear interpolation.
 
-    Extracts current value predictions from `logits`, compares them against
-    stored old values with clipping, and computes the maximum of clipped and
-    unclipped squared errors (PPO-style value clipping).
+    The resulting distribution has exactly two non-zero bins whose expectation
+    equals the original scalar target.
+    """
+    num_bins = support.shape[0]
+    low, high = support[0].item(), support[-1].item()
+    normalized = (targets.float().clamp(low, high) - low) / (high - low)
+    positions = normalized * (num_bins - 1)
+    lower = positions.floor().long()
+    upper = positions.ceil().long()
+    upper_weight = positions - lower.float()
+    lower_weight = 1.0 - upper_weight
+    distribution = torch.zeros((*targets.shape, num_bins), dtype=torch.float32, device=targets.device)
+    distribution.scatter_add_(-1, lower.unsqueeze(-1), lower_weight.unsqueeze(-1))
+    distribution.scatter_add_(-1, upper.unsqueeze(-1), upper_weight.unsqueeze(-1))
+    return distribution
+
+
+def _hl_gauss_target_distribution(
+    targets: torch.Tensor, support: torch.Tensor, sigma_ratio: float = 0.75
+) -> torch.Tensor:
+    """Project scalar targets onto support bins using Gaussian CDF integration (HL-Gauss).
+
+    Each scalar target is treated as a sample from N(mu=target, sigma^2) and the
+    probability mass in each bin is computed by integrating the Gaussian density
+    over the bin interval [z_i - ς/2, z_i + ς/2].
+
+    Reference: Farebrother et al., "Stop Regressing: Training Value Functions via
+    Classification for Scalable Deep RL", ICML 2024.
 
     Args:
-        args: Configuration containing `value_clip` threshold.
-        batch: Mini-batch with "values" (old predictions), "returns",
-            "unconcat_tokens", "total_lengths", and "response_lengths".
-        logits: Value head output with shape `[1, T, 1]`.
-        sum_of_sample_mean: Reduction function that averages per-sample values.
+        targets: Scalar return targets, shape ``[*]``.
+        support: Categorical support points, shape ``[num_bins]``.
+        sigma_ratio: Ratio of sigma to bin width (paper recommends 0.75).
 
     Returns:
-        Tuple of `(loss, metrics)` where `loss` is a scalar tensor and
-        `metrics` contains detached scalars "value_loss" and "value_clipfrac".
+        Target distribution, shape ``[*, num_bins]``.
     """
-    old_values = torch.cat(batch["values"], dim=0)
+    bin_width = support[1] - support[0]  # ς
+    sigma = sigma_ratio * bin_width
 
-    values = get_values(
+    # Bin edges: [z_i - ς/2, z_i + ς/2]
+    bin_lo = support - bin_width / 2  # [num_bins]
+    bin_hi = support + bin_width / 2  # [num_bins]
+
+    # Standardize and compute CDF differences. Clamp to the support range:
+    # targets far outside (> ~6 sigma beyond the outermost bin edge) would
+    # underflow erf to an all-zero distribution.
+    mu = targets.float().clamp(support[0], support[-1]).unsqueeze(-1)  # [*, 1]
+    cdf_hi = 0.5 * (1.0 + torch.erf((bin_hi - mu) / (sigma * 1.4142135623730951)))
+    cdf_lo = 0.5 * (1.0 + torch.erf((bin_lo - mu) / (sigma * 1.4142135623730951)))
+    probs = cdf_hi - cdf_lo  # [*, num_bins]
+
+    # Normalize (edge bins may lose mass outside the support range)
+    return probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-8)
+
+
+def _get_value_logits_list(logits: torch.Tensor, args: Namespace, batch: RolloutBatch) -> list[torch.Tensor]:
+    """Extract raw per-token value logits (before softmax) for each sample."""
+    raw_list = []
+    for logits_chunk, _ in get_responses(
         logits,
         args=args,
         unconcat_tokens=batch["unconcat_tokens"],
         total_lengths=batch["total_lengths"],
         response_lengths=batch["response_lengths"],
         max_seq_lens=batch.get("max_seq_lens", None),
-    )
-    values = torch.cat([value.flatten() for value in values["values"]], dim=0)
+    ):
+        raw_list.append(logits_chunk)
+    return raw_list
 
+
+def value_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Compute value loss and metrics.
+
+    Supports two modes:
+    - ``mse``: PPO-style clipped MSE loss (original behavior).
+    - ``classification``: Cross-entropy against a projected categorical target
+      distribution (C51-style), with scalar predictions obtained via softmax
+      expectation over a discrete support.
+
+    Additionally reports ``value_explained_variance`` via sufficient statistics
+    (n, Σx, Σx²) restricted to loss_mask=1 tokens, so aggregation is correct
+    across micro-batches, DP ranks, and CP ranks.
+
+    Args:
+        args: Configuration namespace.
+        batch: Mini-batch with "values" (old scalar predictions), "returns",
+            "unconcat_tokens", "total_lengths", "response_lengths", "loss_masks".
+        logits: Value head output ``[1, T, D]`` where D=1 (MSE) or num_bins.
+        sum_of_sample_mean: Reduction function that averages per-sample values.
+
+    Returns:
+        Tuple of ``(loss, metrics)``.
+    """
+    old_values = torch.cat(batch["values"], dim=0)
     returns = torch.cat(batch["returns"], dim=0)
 
-    values_clipfrac = torch.abs(values - old_values) > args.value_clip
-    values_clipped = old_values + (values - old_values).clamp(-args.value_clip, args.value_clip)
-    surr1 = (values_clipped - returns) ** 2
-    surr2 = (values - returns) ** 2
-    loss = torch.max(surr1, surr2)
+    use_classification = getattr(args, "value_loss_type", "mse") == "classification"
 
-    loss = sum_of_sample_mean(loss)
-    values_clipfrac = sum_of_sample_mean(values_clipfrac.float())
+    if use_classification:
+        # --- Classification value loss ---
+        num_bins = args.value_num_bins
 
-    # make sure the gradient could backprop correctly.
-    if values.numel() == 0:
-        loss += 0 * values.sum()
+        # Get raw logits [R, num_bins] per sample
+        raw_logits_list = _get_value_logits_list(logits, args, batch)
+        raw_logits = torch.cat([r.reshape(-1, num_bins) for r in raw_logits_list], dim=0)
 
-    reported_loss = {
-        "value_loss": loss.clone().detach(),
-        "value_clipfrac": values_clipfrac.clone().detach(),
-    }
+        # Scalar predictions via softmax expectation (for metrics & EV)
+        support = _value_support(args, raw_logits.device)
+        values = raw_logits.float().softmax(dim=-1) @ support
+
+        # Target distribution projected onto support bins
+        target_type = getattr(args, "value_target_type", "two_hot")
+        if target_type == "hl_gauss":
+            sigma_ratio = getattr(args, "hl_gauss_sigma_ratio", 0.75)
+            target_dist = _hl_gauss_target_distribution(returns, support, sigma_ratio)
+        else:
+            target_dist = _two_hot_target_distribution(returns, support)
+
+        # Cross-entropy loss
+        log_probs = torch.nn.functional.log_softmax(raw_logits.float(), dim=-1)
+        per_token_loss = -(target_dist * log_probs).sum(dim=-1)
+
+        loss = sum_of_sample_mean(per_token_loss)
+
+        # make sure the gradient could backprop correctly.
+        if values.numel() == 0:
+            loss += 0 * raw_logits.sum()
+
+        # Extra classification metrics (per-token, aggregated via sum_of_sample_mean
+        # so that aggregate_train_losses divides by num_tokens correctly)
+        probs = log_probs.exp()
+        nearest_bin = target_dist.argmax(dim=-1)
+        accuracy = sum_of_sample_mean((raw_logits.argmax(dim=-1) == nearest_bin).float())
+        entropy = sum_of_sample_mean(-(probs * log_probs).sum(dim=-1))
+        confidence = sum_of_sample_mean(probs.max(dim=-1).values)
+
+        reported_loss = {
+            "value_loss": loss.clone().detach(),
+            "value_accuracy": accuracy.detach(),
+            "value_entropy": entropy.detach(),
+            "value_confidence": confidence.detach(),
+        }
+    else:
+        # --- Original MSE value loss with PPO clipping ---
+        values = get_values(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            max_seq_lens=batch.get("max_seq_lens", None),
+        )
+        values = torch.cat([value.flatten() for value in values["values"]], dim=0)
+
+        values_clipfrac = torch.abs(values - old_values) > args.value_clip
+        values_clipped = old_values + (values - old_values).clamp(-args.value_clip, args.value_clip)
+        surr1 = (values_clipped - returns) ** 2
+        surr2 = (values - returns) ** 2
+        loss = torch.max(surr1, surr2)
+
+        loss = sum_of_sample_mean(loss)
+        values_clipfrac = sum_of_sample_mean(values_clipfrac.float())
+
+        # make sure the gradient could backprop correctly.
+        if values.numel() == 0:
+            loss += 0 * values.sum()
+
+        reported_loss = {
+            "value_loss": loss.clone().detach(),
+            "value_clipfrac": values_clipfrac.clone().detach(),
+        }
+
+    # Explained variance: EV = 1 - Var(return - value) / Var(return)
+    # Output sufficient statistics (n, Σx, Σx²) instead of computing Var locally.
+    # aggregate_train_losses reconstructs global Var = E[X²] - E[X]² from these sums.
+    # This is correct across micro-batches, DP ranks, and CP ranks, unlike local .var().
+    with torch.no_grad():
+        if values.numel() > 0:
+            # Only count loss_mask=1 tokens: masked (obs/tool) tokens have
+            # return=0 but non-zero value predictions, which would pollute
+            # both Var(returns) and Var(residual).
+            local_loss_masks = get_local_response_loss_masks(
+                batch["total_lengths"],
+                batch["response_lengths"],
+                batch["loss_masks"],
+                args.qkv_format,
+                batch.get("max_seq_lens", None),
+            )
+            active = torch.cat(local_loss_masks, dim=0).to(device=values.device).bool()
+            ev_returns = returns[active]
+            ev_residual = ev_returns - values[active]
+            reported_loss["_ev_n"] = torch.tensor(float(ev_returns.numel()), device=values.device)
+            reported_loss["_ev_returns_sum"] = ev_returns.sum()
+            reported_loss["_ev_returns_sq_sum"] = ev_returns.square().sum()
+            reported_loss["_ev_residual_sum"] = ev_residual.sum()
+            reported_loss["_ev_residual_sq_sum"] = ev_residual.square().sum()
 
     return loss, reported_loss
 

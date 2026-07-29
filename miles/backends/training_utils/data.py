@@ -22,6 +22,22 @@ from .parallel import get_parallel_state
 logger = logging.getLogger(__name__)
 
 
+def tensors_to_cpu(tensor_list):
+    """Move a list of tensors to CPU for transfer via Ray object store."""
+    if tensor_list is None:
+        return None
+    return [t.detach().cpu() for t in tensor_list]
+
+
+def tensors_to_gpu(tensor_list, device=None):
+    """Move a list of CPU tensors back to the current GPU."""
+    if tensor_list is None:
+        return None
+    if device is None:
+        device = torch.cuda.current_device()
+    return [t.to(device=device, dtype=torch.float32) for t in tensor_list]
+
+
 def _rollout_logprob_dtype(args: Namespace) -> torch.dtype:
     if getattr(args, "true_on_policy_mode", False):
         if getattr(args, "bf16", False):

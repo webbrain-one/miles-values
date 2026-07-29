@@ -93,6 +93,18 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 ),
             )
             parser.add_argument(
+                "--colocate-critic",
+                action="store_true",
+                default=False,
+                help=(
+                    "Co-locate critic on the same GPUs as actor (共卡). "
+                    "Critic and actor train sequentially on shared GPUs, "
+                    "exchanging values via Ray object store (CPU tensors) "
+                    "instead of NCCL. Forces --offload-train. "
+                    "Only effective with --advantage-estimator ppo or gae_adaptive."
+                ),
+            )
+            parser.add_argument(
                 "--offload",
                 action="store_true",
                 default=False,
@@ -1109,6 +1121,12 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 default=0,
                 help="number of iterations to linearly warmup for critic model.",
             )
+            parser.add_argument(
+                "--num-critic-epochs",
+                type=int,
+                default=1,
+                help="Number of critic training epochs per rollout step (K>1 for faster value convergence)",
+            )
 
             parser.add_argument("--eps-clip", type=float, default=0.2, help="PPO clip range")
             parser.add_argument("--eps-clip-high", type=float, default=None, help="PPO clip upper range")
@@ -1119,6 +1137,42 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                 help="lower bound of the value for Dual-clip PPO from https://arxiv.org/pdf/1912.09729",
             )
             parser.add_argument("--value-clip", type=float, default=0.2, help="the clip for value loss")
+            parser.add_argument(
+                "--value-loss-type",
+                type=str,
+                default="mse",
+                choices=["mse", "classification"],
+                help="value loss type: 'mse' for scalar regression, 'classification' for categorical distribution (C51-style)",
+            )
+            parser.add_argument(
+                "--value-num-bins",
+                type=int,
+                default=2,
+                help="number of categorical support bins for classification value loss",
+            )
+            parser.add_argument(
+                "--value-reward-range",
+                type=float,
+                nargs=2,
+                default=[0.0, 1.0],
+                metavar=("LOW", "HIGH"),
+                help="reward range for classification value loss support",
+            )
+            parser.add_argument(
+                "--value-target-type",
+                type=str,
+                default="two_hot",
+                choices=["two_hot", "hl_gauss"],
+                help="target distribution projection for classification value loss: "
+                "'two_hot' for linear interpolation to 2 adjacent bins, "
+                "'hl_gauss' for Gaussian CDF smoothing over ~6 bins (recommended for num_bins >= 21)",
+            )
+            parser.add_argument(
+                "--hl-gauss-sigma-ratio",
+                type=float,
+                default=0.75,
+                help="sigma / bin_width ratio for HL-Gauss target distribution (default 0.75, paper recommended)",
+            )
             parser.add_argument(
                 "--kl-coef",
                 type=float,
@@ -1160,6 +1214,7 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
                     "reinforce_plus_plus",
                     "reinforce_plus_plus_baseline",
                     "ppo",
+                    "gae_adaptive",
                 ],
                 default="grpo",
                 help=(
@@ -1200,7 +1255,13 @@ def get_miles_extra_args_provider(add_custom_arguments=None):
             )
             parser.add_argument("--entropy-coef", type=float, default=0.0, help="Entropy loss coef")
             parser.add_argument("--gamma", type=float, default=1.0, help="PPO GAE gamma")
-            parser.add_argument("--lambd", type=float, default=1.0, help="PPO GAE lambd")
+            parser.add_argument("--lambd", type=float, default=1.0, help="PPO GAE lambd for actor")
+            parser.add_argument(
+                "--critic-lambd",
+                type=float,
+                default=1.0,
+                help="PPO GAE lambd for critic value target (default 1.0 = Monte Carlo returns)",
+            )
             parser.add_argument("--normalize-advantages", action="store_true", default=False)
             parser.add_argument(
                 "--disable-grpo-std-normalization",
@@ -2718,7 +2779,7 @@ def miles_validate_args(args):
             "stay alive; it cannot be combined with --load-debug-rollout-data (debug_train_only)."
         )
 
-    args.use_critic = args.advantage_estimator == "ppo"
+    args.use_critic = args.advantage_estimator in ("ppo", "gae_adaptive")
     if args.critic_num_gpus_per_node is None:
         args.critic_num_gpus_per_node = args.actor_num_gpus_per_node
     if args.critic_num_nodes is None:
@@ -2727,6 +2788,17 @@ def miles_validate_args(args):
         args.critic_load = args.load
     if args.critic_lr is None:
         args.critic_lr = args.lr
+
+    # --- colocate-critic: critic shares actor GPUs (time-shared via TMS sleep/wake_up) ---
+    if args.colocate_critic:
+        assert args.use_critic, "--colocate-critic requires --advantage-estimator ppo or gae_adaptive"
+        # Force critic onto the same GPUs as actor
+        args.critic_num_gpus_per_node = args.actor_num_gpus_per_node
+        args.critic_num_nodes = args.actor_num_nodes
+        # Must offload so only one model occupies the GPUs at a time
+        if args.offload_train is None:
+            args.offload_train = True
+        assert args.offload_train, "--colocate-critic requires --offload-train"
 
     if args.offload:
         args.offload_train = True
@@ -2813,7 +2885,7 @@ def miles_validate_args(args):
                 f"* actor_num_nodes {args.actor_num_nodes}, overriding rollout_num_gpus to match actor_num_gpus_per_node * actor_num_nodes."
             )
             args.rollout_num_gpus = args.actor_num_gpus_per_node * args.actor_num_nodes
-            if args.use_critic:
+            if args.use_critic and not args.colocate_critic:
                 args.rollout_num_gpus += args.critic_num_gpus_per_node * args.critic_num_nodes
 
     if args.offload_train is None:

@@ -74,15 +74,37 @@ class RayTrainGroup:
             indep_dp_info=indep_dp_info,
         )
 
-    async def train(self, rollout_id, rollout_data_pack):
-        """Do one rollout training"""
-        await self._broadcast(
-            "train",
-            rollout_id,
-            rollout_data_pack["data_ref"],
-            witness_info=None,
-            attempt=0,
-        )
+    def submit_train(self, rollout_id, rollout_data_pack, external_data=None):
+        """Submit train tasks and return Ray ObjectRefs without awaiting.
+
+        Used by colocate-critic training: the critic returns per-worker value
+        refs immediately, and the actor receives them as ``external_data`` so Ray
+        auto-resolves the dependency (the actor won't start until the critic has
+        finished and slept).  When ``external_data`` is a list, each element is
+        routed to the corresponding worker (DP layouts match one-to-one).
+        """
+        data_ref = rollout_data_pack["data_ref"]
+        if external_data is not None and isinstance(external_data, list):
+            assert len(external_data) == len(self._actor_handles)
+            return [
+                actor.train.remote(rollout_id, data_ref, witness_info=None, attempt=0, external_data=ed)
+                for actor, ed in zip(self._actor_handles, external_data, strict=True)
+            ]
+        return [
+            actor.train.remote(rollout_id, data_ref, witness_info=None, attempt=0, external_data=external_data)
+            for actor in self._actor_handles
+        ]
+
+    async def train(self, rollout_id, rollout_data_pack, external_data=None):
+        """Do one rollout training.
+
+        ``external_data`` is used in colocate-critic mode: the critic returns
+        per-worker CPU value dicts; the actor receives them to skip the NCCL sync.
+        Returns the per-worker results so the caller can forward critic values to
+        the actor (used by the async colocate-critic path).
+        """
+        refs = self.submit_train(rollout_id, rollout_data_pack, external_data=external_data)
+        return await asyncio.gather(*refs)
 
     async def save_model(self, rollout_id, force_sync=False):
         """Save actor model"""

@@ -71,11 +71,21 @@ async def train(args):
         if rollout_id + 1 < args.num_rollout:
             rollout_data_next_future = rollout_manager.generate.remote(rollout_id + 1)
 
+        colocate_critic = getattr(args, "colocate_critic", False)
+        colocate_critic_only = colocate_critic and rollout_id < args.num_critic_only_steps
         if args.use_critic:
-            critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_curr_ref))
-            if rollout_id >= args.num_critic_only_steps:
-                await actor_model.train(rollout_id, rollout_data_curr_ref)
-            await critic_task
+            if colocate_critic:
+                # Colocate-critic: the critic trains first and returns per-worker
+                # values via Ray; the actor then trains using those values as
+                # external_data (skipping the NCCL value sync).
+                value_results = await critic_model.train(rollout_id, rollout_data_curr_ref)
+                if rollout_id >= args.num_critic_only_steps:
+                    await actor_model.train(rollout_id, rollout_data_curr_ref, external_data=value_results)
+            else:
+                critic_task = await eager_create_task(critic_model.train(rollout_id, rollout_data_curr_ref))
+                if rollout_id >= args.num_critic_only_steps:
+                    await actor_model.train(rollout_id, rollout_data_curr_ref)
+                await critic_task
         else:
             await actor_model.train(rollout_id, rollout_data_curr_ref)
         remove_rollout_data_refs(args, rollout_data_curr_ref)
@@ -85,20 +95,27 @@ async def train(args):
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
         ):
             force_sync = external_save or rollout_id == args.num_rollout - 1
-            await actor_model.save_model(rollout_id, force_sync=force_sync)
+            # Colocate-critic critic-only warmup: the actor is untrained, skip its save.
+            if not colocate_critic_only:
+                await actor_model.save_model(rollout_id, force_sync=force_sync)
             if args.use_critic:
                 await critic_model.save_model(rollout_id, force_sync=force_sync)
             await rollout_manager.save.remote(rollout_id)
             if external_save:
                 os.remove(args.save_trigger_sentinel)
 
-        if (rollout_id + 1) % args.update_weights_interval == 0:
+        # During colocate-critic critic-only steps the actor weights are unchanged,
+        # so skip the expensive sync + weight-version bump. Scoped to colocate_critic
+        # so the separated-critic path keeps its original behavior exactly.
+        if (rollout_id + 1) % args.update_weights_interval == 0 and not colocate_critic_only:
             # sync generate before update weights to prevent update weight in the middle of generation
             rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
             rollout_data_next_future = None
             await actor_model.update_weights(rollout_id=rollout_id)
 
-        if should_run_periodic_action(rollout_id, args.eval_interval, num_rollout_per_epoch):
+        if not colocate_critic_only and should_run_periodic_action(
+            rollout_id, args.eval_interval, num_rollout_per_epoch
+        ):
             await rollout_manager.eval.remote(rollout_id)
 
         if (

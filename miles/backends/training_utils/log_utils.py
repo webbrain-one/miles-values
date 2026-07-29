@@ -405,7 +405,46 @@ def aggregate_train_losses(
     for key, value in zip(keys, values[1:], strict=False):
         loss_reduced[key] = value * parallel_state.cp.size / num_samples_or_tokens
 
+    # Compute explained variance from sufficient statistics.
+    # The _ev_* keys carry raw sums that went through the standard pipeline
+    # (sum across microbatches → all_reduce → × cp_size / num_samples_or_tokens).
+    # We invert that division to recover the raw global sums, then compute
+    # Var(X) = E[X²] - E[X]² for both returns and residuals.
+    _compute_explained_variance_from_stats(loss_reduced, num_samples_or_tokens, parallel_state.cp.size)
+
     return loss_reduced
+
+
+def _compute_explained_variance_from_stats(
+    loss_reduced: dict[str, float],
+    num_samples_or_tokens: float,
+    cp_size: int,
+) -> None:
+    """Compute global explained variance from sufficient statistics and clean up internal keys."""
+    ev_keys = ("_ev_n", "_ev_returns_sum", "_ev_returns_sq_sum", "_ev_residual_sum", "_ev_residual_sq_sum")
+    if not all(k in loss_reduced for k in ev_keys):
+        return
+
+    # Invert the standard normalization to recover raw global sums:
+    #   stored = raw_sum * cp_size / num_samples_or_tokens
+    #   raw_sum = stored * num_samples_or_tokens / cp_size
+    inv = num_samples_or_tokens / cp_size
+
+    n = loss_reduced["_ev_n"] * inv
+    ret_sum = loss_reduced["_ev_returns_sum"] * inv
+    ret_sq = loss_reduced["_ev_returns_sq_sum"] * inv
+    res_sum = loss_reduced["_ev_residual_sum"] * inv
+    res_sq = loss_reduced["_ev_residual_sq_sum"] * inv
+
+    if n > 1:
+        ret_var = ret_sq / n - (ret_sum / n) ** 2
+        res_var = res_sq / n - (res_sum / n) ** 2
+        loss_reduced["value_explained_variance"] = 1.0 - res_var / ret_var if ret_var > 1e-8 else 0.0
+    else:
+        loss_reduced["value_explained_variance"] = 0.0
+
+    for k in ev_keys:
+        del loss_reduced[k]
 
 
 def log_train_step(

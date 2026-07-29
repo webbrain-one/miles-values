@@ -23,6 +23,7 @@ def compute_advantages(
     response_lengths: list[int],
     values: list[torch.Tensor] | None = None,
     max_seq_lens: list[int] | None = None,
+    lambd_override: float | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """Dispatch to the configured advantage estimator.
 
@@ -43,6 +44,8 @@ def compute_advantages(
         response_lengths: List length `B`; `response_lengths[i] = R_i`.
         values: `None` or list length `B`; `values[i]` has shape `[C_i]`. PPO requires this input.
         max_seq_lens: `None` or list length `B`; `max_seq_lens[i] = P_i`. Required for BSHD with CP.
+        lambd_override: If not None, use this value instead of ``args.lambd`` (e.g. the critic
+            computes value targets with ``--critic-lambd``; 1.0 gives Monte Carlo returns).
 
     `C_i = R_i` when CP size is 1. With CP size greater than 1, `0 <= C_i <= R_i`; `C_i` can be zero and can differ across ranks. THD partitions a sequence of length `T_i`, while BSHD partitions the padded maximum sequence length, so the two formats do not guarantee the same `C_i`.
 
@@ -50,6 +53,7 @@ def compute_advantages(
         `advantages`: List length `B`; `advantages[i]` has shape `[C_i]`.
         `returns`: List length `B`; `returns[i]` has shape `[C_i]`.
     """
+    lambd = lambd_override if lambd_override is not None else args.lambd
     if args.advantage_estimator in ["grpo", "gspo"]:
         rewards = torch.tensor(rewards, dtype=torch.float32, device=kl[0].device)
         returns = get_grpo_returns(rewards, kl)
@@ -73,7 +77,7 @@ def compute_advantages(
             max_seq_lens=max_seq_lens,
             loss_masks=loss_masks,
             gamma=args.gamma,
-            lambd=args.lambd,
+            lambd=lambd,
         )
 
     elif args.advantage_estimator == "reinforce_plus_plus":
@@ -98,6 +102,33 @@ def compute_advantages(
             kl_coef=args.kl_coef,
         )
         returns = advantages
+
+    elif args.advantage_estimator == "gae_adaptive":
+        from miles.backends.training_utils.loss_hub.gae_adaptive import get_gae_adaptive_advantages
+
+        _gae_cfg = getattr(args, "gae_adaptive", None) or {}
+        # When lambd_override is set (e.g. --critic-lambd 1.0), force fixed
+        # mode so the override takes effect instead of being ignored by
+        # adaptive lambda computation.
+        mode = "fixed" if lambd_override is not None else str(_gae_cfg.get("mode", "fixed"))
+        advantages, returns = get_gae_adaptive_advantages(
+            rewards=rewards,
+            kl=kl,
+            loss_masks=loss_masks,
+            values=values,
+            response_lengths=response_lengths,
+            total_lengths=total_lengths,
+            kl_coef=args.kl_coef,
+            gamma=args.gamma,
+            lambd=lambd,
+            mode=mode,
+            alpha=float(_gae_cfg.get("alpha", 1.0)),
+            min_length=int(_gae_cfg.get("min_length", 50)),
+            chunked_threshold=int(_gae_cfg.get("chunked_threshold", 8192)),
+            chunk_size=int(_gae_cfg.get("chunk_size", 128)),
+            qkv_format=args.qkv_format,
+            max_seq_lens=max_seq_lens,
+        )
 
     else:
         raise NotImplementedError(f"advantage_estimator {args.advantage_estimator} is not supported. ")
@@ -176,6 +207,13 @@ def normalize_advantages(
             process_group=dp_group,
             shift_mean=True,
         )
+        # Detach to prevent autograd graph from linking all micro-batch
+        # advantages through the shared cat→whiten→split chain.  Without
+        # this, Megatron's per-micro-batch backward frees the graph on the
+        # first micro-batch and crashes on the second with "backward through
+        # the graph a second time".  Advantages are fixed targets (like
+        # rewards) and should never carry gradients.
+        whitened_advs_flat = whitened_advs_flat.detach()
         chunk_lengths = [chunk.size(0) for chunk in advantages]
         advantages = list(torch.split(whitened_advs_flat, chunk_lengths))
 
