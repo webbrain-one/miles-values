@@ -3,6 +3,7 @@ from argparse import Namespace
 import torch
 
 from miles.backends.training_utils.cp_utils import get_logits_and_tokens_offset_with_cp
+from miles.backends.training_utils.loss_hub.gae_adaptive import get_gae_adaptive_advantages
 from miles.backends.training_utils.loss_hub.math_utils import (
     get_advantages_and_returns_batch,
     get_grpo_returns,
@@ -104,8 +105,6 @@ def compute_advantages(
         returns = advantages
 
     elif args.advantage_estimator == "gae_adaptive":
-        from miles.backends.training_utils.loss_hub.gae_adaptive import get_gae_adaptive_advantages
-
         _gae_cfg = getattr(args, "gae_adaptive", None) or {}
         # When lambd_override is set (e.g. --critic-lambd 1.0), force fixed
         # mode so the override takes effect instead of being ignored by
