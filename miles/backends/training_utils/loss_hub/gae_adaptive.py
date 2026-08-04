@@ -47,18 +47,10 @@ from miles.backends.training_utils.cp_utils import (
 from miles.backends.training_utils.loss_hub.math_utils import chunked_gae
 from miles.backends.training_utils.parallel import get_parallel_state
 
-# Adaptive λ is capped at ``1 - lambd_cap``; this is that ε, not the cap
-# itself.  Override via ``gae_adaptive.lambd_cap``.  The default 1e-6 puts the
-# cap at 0.999999, which for α=1.5 only binds past l = 666k active tokens —
-# i.e. never in practice, so the adaptive formula is what actually runs.
-_DEFAULT_LAMBD_CAP = 1e-6
-
-
 def _compute_adaptive_lambd(
     effective_length: int,
     alpha: float,
     min_length: int,
-    lambd_cap: float = _DEFAULT_LAMBD_CAP,
 ) -> float:
     """Compute per-sample λ from effective length using Length-Adaptive formula.
 
@@ -69,19 +61,15 @@ def _compute_adaptive_lambd(
         - total weight sum ≈ α × l (proportional to length)
         - l < min_length → λ=1.0 (uniform, no decay)
 
-    λ is upper-bounded by ``1 - lambd_cap``.  That bound binds once
-    α × l > 1/lambd_cap, and while it binds the length-invariance above is
-    LOST: λ is then a constant, so the earliest-token weight reverts to
-    (1-lambd_cap)^l, which decays with l exactly like fixed-λ GAE.  Hence the
-    1e-6 default — it pushes the bound out to l = 1/(α × 1e-6) active tokens,
-    far beyond any real trajectory, so the adaptive formula governs.  float64
-    is used throughout the scan, so a bound this close to 1 is numerically
-    safe; note the ``min_length`` branch above already returns λ=1.0 exactly.
+    The formula is always < 1 for finite l and the scan runs in float64, so no
+    upper bound is needed.  The floor guards α × l < 1 (small α with small
+    min_length), where the formula would go negative — a sign-alternating GAE
+    recursion that is never intended; λ=0 (one-step TD) is the sane limit.
     """
     if effective_length < max(min_length, 2):
         return 1.0
     lam = 1.0 - 1.0 / (alpha * effective_length)
-    return min(max(lam, 0.0), 1.0 - lambd_cap)
+    return max(lam, 0.0)
 
 
 def _gae_loop(
@@ -175,7 +163,6 @@ def get_gae_adaptive_advantages(
     min_length: int = 50,
     chunked_threshold: int = _DEFAULT_CHUNKED_THRESHOLD,
     chunk_size: int = _DEFAULT_CHUNK_SIZE,
-    lambd_cap: float = _DEFAULT_LAMBD_CAP,
     qkv_format: str = "thd",
     max_seq_lens: list[int] | None = None,
 ) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
@@ -199,10 +186,6 @@ def get_gae_adaptive_advantages(
                     λ=1.0 (only used when mode="adaptive").
         chunked_threshold: Use chunked scan when active tokens >= this.
         chunk_size: Chunk size for parallel scan kernel.
-        lambd_cap: ε in the λ bound ``λ <= 1 - lambd_cap`` (only used when
-                   mode="adaptive"). Binds for α × l > 1/lambd_cap; while it
-                   binds the length-invariance of the adaptive formula is lost.
-                   See ``_compute_adaptive_lambd``.
         qkv_format: Sequence layout used to split tensors across CP ranks
                     ("thd" or "bshd").
         max_seq_lens: BSHD padded lengths per sample, or None for THD / CP=1.
@@ -246,7 +229,7 @@ def get_gae_adaptive_advantages(
         # Determine λ for this sample (γ is always fixed)
         effective_length = int(full_mask.sum().item())
         if mode == "adaptive":
-            sample_lambd = _compute_adaptive_lambd(effective_length, alpha, min_length, lambd_cap)
+            sample_lambd = _compute_adaptive_lambd(effective_length, alpha, min_length)
         else:
             sample_lambd = lambd
 
